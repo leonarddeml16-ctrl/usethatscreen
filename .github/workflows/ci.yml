@@ -1,0 +1,208 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  protocol:
+    name: Protocol vectors
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install cryptography
+      - name: Vectors match tools/vectors.json
+        run: python tools/usethatscreen_ref.py vectors | diff - tools/vectors.json
+
+  macos:
+    name: macOS host
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: macos
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift --version
+      - run: swift test
+      - run: swift build -c release
+
+  windows:
+    name: Windows host
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: windows
+      - run: cargo test
+      - run: cargo build --release
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          & $iscc installer/usethatscreen.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UseThatScreen-windows-setup
+          path: windows/installer/out/UseThatScreen-windows-x64-setup.exe
+          if-no-files-found: error
+      - name: Test installer upgrade and uninstall cleanup
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          function Invoke-Setup([string]$FilePath, [string[]]$Arguments, [switch]$WaitForChildren) {
+            $log = Join-Path $env:RUNNER_TEMP 'usethatscreen-setup-test.log'
+            if (Test-Path $log) { Remove-Item $log }
+            $process = Start-Process $FilePath -ArgumentList (
+              $Arguments + @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/LOG="' + $log + '"'))
+            ) -Wait:$WaitForChildren -PassThru
+            if (-not $process.WaitForExit(30000)) {
+              if (Test-Path $log) { Get-Content $log }
+              throw "$FilePath did not finish within 30 seconds"
+            }
+            if (Test-Path $log) {
+              $output = Get-Content $log
+              $output | Write-Host
+              if ($output -match 'Internal error:') { throw "Internal error in $FilePath" }
+            }
+            if ($process.ExitCode -ne 0) { throw "$FilePath exited with code $($process.ExitCode)" }
+          }
+
+          $setup = Resolve-Path installer/out/UseThatScreen-windows-x64-setup.exe
+          $installDir = Join-Path $env:RUNNER_TEMP 'UseThatScreen Install'
+          $dataDir = Join-Path $env:APPDATA 'UseThatScreen'
+          $dataFiles = @('host.json', 'host.json.lock', 'host.json.tmp')
+          $environmentKey = 'HKCU:\Environment'
+          $basePath = 'C:\other;C:\tools;'
+          foreach ($test in @(
+            @{ Tasks = 'addtopath'; Before = $basePath; Installed = "$basePath;$installDir" },
+            @{ Tasks = 'addtopath'; Before = "C:\other;$installDir;C:\tools;"; Installed = "C:\other;$installDir;C:\tools;" },
+            @{ Tasks = 'desktopicon'; Before = "C:\other;$installDir;C:\tools;"; Installed = "C:\other;$installDir;C:\tools;" }
+          )) {
+            Set-ItemProperty -Path $environmentKey -Name Path -Value $test.Before
+            Invoke-Setup $setup @('/SP-', '/CURRENTUSER', ('/DIR="' + $installDir + '"'), "/TASKS=$($test.Tasks)")
+            if ((Get-ItemPropertyValue $environmentKey Path) -cne $test.Installed) {
+              throw "Unexpected PATH after installing with tasks $($test.Tasks)"
+            }
+            New-Item -Path $dataDir -ItemType Directory -Force | Out-Null
+            foreach ($file in $dataFiles) {
+              Set-Content -LiteralPath (Join-Path $dataDir $file) -Value 'fixture'
+            }
+            if ($test.Before -eq $basePath) {
+              Invoke-Setup $setup @('/SP-', '/CURRENTUSER', ('/DIR="' + $installDir + '"'), '/TASKS=addtopath')
+              if ((Get-Content -LiteralPath (Join-Path $dataDir 'host.json')) -cne 'fixture') {
+                throw 'Upgrade did not preserve host data'
+              }
+            }
+            Invoke-Setup (Join-Path $installDir 'unins000.exe') @() -WaitForChildren
+            if ((Get-ItemPropertyValue $environmentKey Path) -cne $test.Before) {
+              throw "Uninstall did not restore the original PATH for tasks $($test.Tasks)"
+            }
+            foreach ($file in $dataFiles) {
+              if (Test-Path -LiteralPath (Join-Path $dataDir $file)) {
+                throw "Uninstall left behind $file"
+              }
+            }
+            if ((Test-Path -LiteralPath $dataDir) -or (Test-Path 'HKCU:\Software\UseThatScreen')) {
+              throw 'Uninstall left behind the UseThatScreen data directory or registry key'
+            }
+          }
+      - name: Test display resolution configuration
+        shell: powershell
+        run: |
+          $settings = Join-Path $env:RUNNER_TEMP 'vdd_settings.xml'
+          '<vdd_settings><resolutions><resolution><width>2000</width><height>1200</height><refresh_rate>60</refresh_rate></resolution></resolutions></vdd_settings>' |
+            Set-Content -LiteralPath $settings -Encoding UTF8
+          & .\installer\add-vdd-resolutions.ps1 -SettingsPath $settings
+          $hash = (Get-FileHash $settings).Hash
+          [xml]$config = Get-Content -LiteralPath $settings -Raw
+          if ($config.SelectNodes('/vdd_settings/resolutions/resolution[refresh_rate=60]').Count -ne 16) {
+            throw 'Expected 16 display resolutions at 60 Hz'
+          }
+          & .\installer\add-vdd-resolutions.ps1 -SettingsPath $settings
+          if ((Get-FileHash $settings).Hash -ne $hash) { throw 'Applying resolutions twice changed the file' }
+
+          $defaultSizes = @('1024x768', '1280x720', '1920x1080', '2560x1440', '3840x2160')
+          $defaultResolutions = foreach ($size in $defaultSizes) {
+            $width, $height = $size.Split('x')
+            "<resolution><width>$width</width><height>$height</height><refresh_rate>30</refresh_rate></resolution>"
+          }
+          [xml]$reportedConfig = '<vdd_settings><global/><resolutions/></vdd_settings>'
+          $reportedConfig.SelectSingleNode('/vdd_settings/resolutions').InnerXml = $defaultResolutions -join ''
+          $global = $reportedConfig.SelectSingleNode('/vdd_settings/global')
+          $global.InnerXml = (60, 90, 120, 144, 165, 244 | ForEach-Object { "<g_refresh_rate>$_</g_refresh_rate>" }) -join ''
+          $reportedConfig.Save($settings)
+          & .\installer\add-vdd-resolutions.ps1 -SettingsPath $settings
+          [xml]$config = Get-Content -LiteralPath $settings -Raw
+          $rates = $config.SelectNodes('/vdd_settings/global/g_refresh_rate')
+          $resolutions = $config.SelectNodes('/vdd_settings/resolutions/resolution')
+          $localRates = $config.SelectNodes('/vdd_settings/resolutions/resolution/refresh_rate')
+          if ($resolutions.Count -ne 21 -or $localRates.Count -ne 21 -or $rates.Count -ne 3 -or
+              ($rates.InnerText -join ',') -ne '60,90,120' -or $localRates.InnerText -contains '60') {
+            throw 'Expected 21 resolutions with 84 modes and no duplicate 60 Hz entries'
+          }
+
+          # Recreate the affected configuration with every Android size already present.
+          foreach ($rate in $config.SelectNodes('/vdd_settings/resolutions/resolution[position() > 5]/refresh_rate')) {
+            $rate.InnerText = '60'
+          }
+          $config.SelectSingleNode('/vdd_settings/global').InnerXml = $global.InnerXml
+          $config.Save($settings)
+          & .\installer\add-vdd-resolutions.ps1 -SettingsPath $settings
+          [xml]$repaired = Get-Content -LiteralPath $settings -Raw
+          if ($repaired.SelectNodes('/vdd_settings/resolutions/resolution[refresh_rate=30]').Count -ne 21 -or
+              $repaired.SelectNodes('/vdd_settings/global/g_refresh_rate').Count -ne 3) {
+            throw 'Expected the already affected configuration to recover to 84 modes'
+          }
+          $hash = (Get-FileHash $settings).Hash
+          & .\installer\add-vdd-resolutions.ps1 -SettingsPath $settings
+          if ((Get-FileHash $settings).Hash -ne $hash) { throw 'Applying the repair twice changed the file' }
+
+          $global.InnerXml = (60, 75, 90, 100, 120 | ForEach-Object { "<g_refresh_rate>$_</g_refresh_rate>" }) -join ''
+          $reportedConfig.Save($settings)
+          $hash = (Get-FileHash $settings).Hash
+          $rejected = $false
+          try {
+            & .\installer\add-vdd-resolutions.ps1 -SettingsPath $settings
+          } catch {
+            if ($_.Exception.Message -notlike '*exceeding the 90 mode budget*') { throw }
+            $rejected = $true
+          }
+          if (-not $rejected -or (Get-FileHash $settings).Hash -ne $hash) {
+            throw 'Expected the over-budget configuration to be rejected without a write'
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: usethatscreen-win
+          path: |
+            windows/target/release/usethatscreen-win.exe
+            windows/target/release/usethatscreen-gui.exe
+            windows/installer/out/UseThatScreen-windows-x64-setup.exe
+
+  android:
+    name: Android client
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+      - run: ./gradlew testDebugUnitTest assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: usethatscreen-android-debug
+          path: android/app/build/outputs/apk/debug/app-debug.apk

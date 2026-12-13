@@ -1,0 +1,66 @@
+name: iPad app (unsigned IPA)
+
+# Builds the iPad app without a signature. Sign and install the .ipa on the iPad with
+# AltStore or Sideloadly using your own Apple ID (see docs/IPAD-WINDOWS.md).
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "ipad/**"
+      - "macos/Sources/UseThatScreenProtocol/**"
+      - ".github/workflows/ipad-ipa.yml"
+
+jobs:
+  ipa:
+    name: Build IPA
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate the Xcode project
+        working-directory: ipad
+        run: xcodegen generate
+      - name: Build for iPad without signing
+        working-directory: ipad
+        run: |
+          xcodebuild \
+            -project UseThatScreen.xcodeproj \
+            -scheme UseThatScreen \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+      - name: Package the IPA
+        working-directory: ipad
+        run: |
+          rm -rf Payload UseThatScreen.ipa
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/UseThatScreen.app Payload/
+          zip -qry UseThatScreen.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UseThatScreen-ipa
+          path: ipad/UseThatScreen.ipa
+          if-no-files-found: error
+
+  unit-tests:
+    name: iPad unit tests
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate the Xcode project
+        working-directory: ipad
+        run: xcodegen generate
+      - name: Test on a simulator
+        working-directory: ipad
+        run: |
+          xcodebuild test \
+            -project UseThatScreen.xcodeproj \
+            -scheme UseThatScreen \
+            -destination 'platform=iOS Simulator,name=iPad (10th generation)' \
+            CODE_SIGNING_ALLOWED=NO
